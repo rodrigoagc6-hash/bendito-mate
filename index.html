@@ -193,6 +193,7 @@ function toast(msg, tipo="success") {
 }
 
 function cerrarModal(id) { document.getElementById(id).classList.remove("open"); }
+window.cerrarModal = cerrarModal;
 
 // ── NAV ─────────────────────────────────────────────────
 window.navTo = function(page, btn) {
@@ -208,6 +209,10 @@ window.navTo = function(page, btn) {
   if (page==="config")     renderConfig();
   if (page==="pendientes") { filtrarPendientes("todos"); renderPendientes(); }
 }
+
+const APP_VERSION = "v1.4 · 26 dic 2026";
+// Fuerza al navegador a bajar la última versión (salta la copia guardada en caché)
+window.actualizarApp = function() { location.href = location.pathname + "?v=" + Date.now(); }
 
 const CLOUDINARY_CLOUD = "euznmg7q";
 const CLOUDINARY_PRESET = "bendito_mate_unsigned"; // preset sin firma
@@ -446,6 +451,155 @@ window.irDesdeMas = function(page) {
   const mas = document.getElementById("nav-mas"); if (mas) mas.classList.add("active");
 }
 
+// ── RESUMEN MENSUAL ─────────────────────────────────────
+// Todo en hora LOCAL (Argentina). Antes se usaba UTC y las ventas de la noche caían en el día/mes siguiente.
+function fechaVenta(v) {
+  const f = v.fecha;
+  if (!f) return new Date();                       // venta recién guardada, el servidor aún no confirmó la fecha
+  if (typeof f.toDate === "function") return f.toDate();
+  const d = new Date(f);
+  return isNaN(d) ? null : d;
+}
+function claveMes(d) { return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0"); }
+function claveDia(d) { return claveMes(d) + "-" + String(d.getDate()).padStart(2,"0"); }
+function nombreMes(clave) {
+  const [y,m] = clave.split("-").map(Number);
+  const t = new Date(y, m-1, 1).toLocaleDateString("es-AR", {month:"long", year:"numeric"});
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+
+// Ganancia = lo cobrado (incluye recargo de tarjeta y adicionales) - costo de los productos.
+// Los adicionales (grabado, envío) suman como ingreso SIN costo, porque no tienen costo cargado.
+function calcularResumen(listaVentas, listaDetalle, listaProductos, ahora) {
+  ahora = ahora || new Date();
+  const costoActual = {};
+  listaProductos.forEach(p => { costoActual[(p.art||"").toUpperCase()] = parseFloat(p.costo||0); });
+  const porVenta = {};
+  listaDetalle.forEach(d => { (porVenta[d.id_venta] = porVenta[d.id_venta] || []).push(d); });
+
+  const claveAct  = claveMes(ahora);
+  const clavePrev = claveMes(new Date(ahora.getFullYear(), ahora.getMonth()-1, 1));
+  const hoyDia    = ahora.getDate();
+  const vacio = clave => ({clave, vendido:0, costo:0, pedidos:0, sinCosto:0, canales:{}});
+  const meses = {};
+  const prevMismoPeriodo = vacio(clavePrev);
+
+  listaVentas.forEach(v => {
+    const f = fechaVenta(v); if (!f) return;
+    const k = claveMes(f);
+    const m = meses[k] = meses[k] || vacio(k);
+    const total = parseFloat(v.total || 0);
+    let costo = 0, sinCosto = 0;
+    (porVenta[v.id] || []).forEach(d => {
+      if ((d.art||"").toUpperCase() === "ADICIONAL") return;
+      const cant = parseInt(d.cantidad || 1);
+      let cu = d.costo_unitario;                    // costo guardado al momento de la venta
+      if (cu === undefined || cu === null || cu === "") cu = costoActual[(d.art||"").toUpperCase()]; // ventas viejas
+      cu = parseFloat(cu);
+      if (!cu) { sinCosto += cant; cu = 0; }
+      costo += cu * cant;
+    });
+    m.vendido += total; m.costo += costo; m.pedidos += 1; m.sinCosto += sinCosto;
+    const c = v.canal || "—"; m.canales[c] = (m.canales[c] || 0) + 1;
+    if (k === clavePrev && f.getDate() <= hoyDia) {
+      prevMismoPeriodo.vendido += total; prevMismoPeriodo.costo += costo; prevMismoPeriodo.pedidos += 1;
+    }
+  });
+
+  if (!meses[claveAct]) meses[claveAct] = vacio(claveAct);   // el mes actual siempre aparece, aunque no haya ventas
+  const lista = Object.values(meses).sort((a,b) => b.clave.localeCompare(a.clave));
+  const cerrar = m => { m.ganancia = m.vendido - m.costo; m.margen = m.vendido > 0 ? m.ganancia / m.vendido * 100 : 0; };
+  lista.forEach(cerrar); cerrar(prevMismoPeriodo);
+  return { lista, actual: meses[claveAct], prevMismoPeriodo, claveAct, clavePrev, hoyDia };
+}
+
+function $$(n) { return "$" + Math.round(n).toLocaleString("es-AR"); }
+
+function renderResumenMensual() {
+  const cont  = document.getElementById("h-resumen");
+  const meses = document.getElementById("h-meses");
+  if (!cont || !meses) return;
+
+  const R = calcularResumen(ventas, detalleVentas, productos);
+  const a = R.actual, pv = R.prevMismoPeriodo;
+  const colMargen = a.margen >= 50 ? "var(--accent)" : a.margen >= 30 ? "var(--warn)" : "var(--danger)";
+
+  // comparación contra el MISMO período del mes pasado (no contra el mes completo, que sería injusto a mitad de mes)
+  let comp = '<span style="color:var(--text3)">Sin ventas del mes pasado para comparar</span>';
+  if (pv.pedidos > 0 && pv.ganancia > 0) {
+    const pct = (a.ganancia - pv.ganancia) / pv.ganancia * 100;
+    const sube = pct >= 0;
+    comp = `<span style="color:${sube?"var(--ok)":"var(--danger)"};font-weight:700">${sube?"▲":"▼"} ${Math.abs(pct).toFixed(0)}%</span>
+            <span style="color:var(--text2)"> vs. el mismo período del mes pasado (1 al ${R.hoyDia}: ${$$(pv.ganancia)})</span>`;
+  }
+
+  const topCanal = Object.entries(a.canales).sort((x,y) => y[1]-x[1])[0];
+  const ticket   = a.pedidos > 0 ? a.vendido / a.pedidos : 0;
+  const aviso = a.sinCosto > 0
+    ? `<div style="margin-top:12px;font-size:12px;color:var(--warn);background:rgba(224,160,82,.1);border-radius:8px;padding:8px 10px">
+         ⚠ ${a.sinCosto} unidad${a.sinCosto!==1?"es":""} sin costo cargado este mes: la ganancia real es menor a la que se ve.</div>` : "";
+
+  cont.innerHTML = `
+    <div class="card" style="border-color:rgba(74,184,240,.3);background:linear-gradient(135deg,rgba(74,184,240,.08),rgba(125,212,248,.02))">
+      <div class="card-title">Mes actual · ${nombreMes(R.claveAct)}</div>
+      <div style="font-size:11px;color:var(--text2);font-weight:700;letter-spacing:.08em">GANANCIA</div>
+      <div style="font-size:40px;font-weight:900;letter-spacing:-.03em;color:${a.ganancia<0?"var(--danger)":"var(--accent)"};line-height:1.1">${$$(a.ganancia)}</div>
+      <div style="font-size:12px;margin-top:6px">${comp}</div>
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:14px">
+        <div style="background:var(--card2);border-radius:var(--radius-sm);padding:10px"><div class="metric-label">Cobrado</div><div style="font-size:17px;font-weight:800">${$$(a.vendido)}</div></div>
+        <div style="background:var(--card2);border-radius:var(--radius-sm);padding:10px"><div class="metric-label">Costo</div><div style="font-size:17px;font-weight:800;color:var(--text2)">${$$(a.costo)}</div></div>
+        <div style="background:var(--card2);border-radius:var(--radius-sm);padding:10px"><div class="metric-label">Margen</div><div style="font-size:17px;font-weight:800;color:${colMargen}">${a.margen.toFixed(0)}%</div></div>
+      </div>
+      <div style="font-size:12px;color:var(--text2);margin-top:12px">
+        ${a.pedidos} pedido${a.pedidos!==1?"s":""} · ticket promedio ${$$(ticket)}${topCanal?` · canal líder: ${topCanal[0]}`:""}
+      </div>
+      ${aviso}
+    </div>`;
+
+  const maxG = Math.max(1, ...R.lista.map(m => m.ganancia));
+  const acumulado = R.lista.reduce((s,m) => s + m.ganancia, 0);
+  meses.innerHTML = `
+    <div class="card">
+      <div class="card-title">Mes a mes · tocá un mes para ver sus pedidos</div>
+      ${R.lista.map(m => {
+        const esAct = m.clave === R.claveAct;
+        const ancho = Math.max(2, Math.max(0, m.ganancia) / maxG * 100);
+        return `
+        <div onclick="filtrarMes('${m.clave}')" style="padding:12px 0;border-bottom:1px solid var(--border);cursor:pointer">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
+            <span style="font-size:14px;font-weight:${esAct?800:600};color:${esAct?"var(--accent)":"var(--text)"}">${nombreMes(m.clave)}${esAct?" · en curso":""}</span>
+            <span style="font-size:16px;font-weight:800;color:${m.ganancia<0?"var(--danger)":"var(--text)"}">${$$(m.ganancia)}</span>
+          </div>
+          <div style="height:6px;background:var(--border);border-radius:3px;margin:8px 0 6px;overflow:hidden">
+            <div style="height:100%;width:${ancho}%;background:${esAct?"var(--accent)":"var(--accent2)"};opacity:${esAct?1:.55};border-radius:3px"></div>
+          </div>
+          <div style="font-size:11px;color:var(--text2)">Cobrado ${$$(m.vendido)} · ${m.pedidos} pedido${m.pedidos!==1?"s":""} · margen ${m.margen.toFixed(0)}%${m.sinCosto?` · <span style="color:var(--warn)">⚠ ${m.sinCosto} u. sin costo</span>`:""}</div>
+        </div>`;
+      }).join("")}
+      <div style="display:flex;justify-content:space-between;padding-top:12px;font-size:13px">
+        <span style="color:var(--text2)">Ganancia acumulada (todos los meses)</span>
+        <b style="color:var(--accent)">${$$(acumulado)}</b>
+      </div>
+      <div style="font-size:10px;color:var(--text3);margin-top:10px;line-height:1.5">
+        Ganancia = lo cobrado − costo de los productos. Los adicionales (grabado, envío) suman sin costo.
+        El margen es sobre el precio de venta. En ventas anteriores a esta versión se usa el costo actual del producto.
+      </div>
+    </div>`;
+}
+
+window.filtrarMes = function(clave) {
+  const fil = ventas.filter(v => { const f = fechaVenta(v); return f && claveMes(f) === clave; });
+  ["hoy","semana","mes","todo"].forEach(p => {
+    const b = document.getElementById(`filtro-${p}`); if (b) b.className = "btn-sm btn-secondary";
+  });
+  const lab = document.getElementById("h-filtro-label");
+  lab.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;background:var(--card2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 12px;font-size:13px">
+      <span>Mostrando <b>${nombreMes(clave)}</b> · ${fil.length} pedido${fil.length!==1?"s":""}</span>
+      <button class="btn-sm btn-secondary" onclick="filtrarFecha('todo')">✕ Ver todos</button></div>`;
+  renderHistorial(fil);
+  lab.scrollIntoView({behavior:"smooth", block:"start"});
+}
+
 // ── CARGA INICIAL DE DATOS ──────────────────────────────
 async function cargarDatos() {
   // Productos en tiempo real
@@ -466,16 +620,16 @@ async function cargarDatos() {
   // Detalle ventas
   onSnapshot(collection(db, "detalle_ventas"), snap => {
     detalleVentas = snap.docs.map(d => ({id:d.id, ...d.data()}));
+    renderResumenMensual();
+    renderPendientes();
   });
 }
 
 // ── MÉTRICAS ────────────────────────────────────────────
 function renderMetricas() {
-  const hoy  = new Date().toISOString().slice(0,10);
-  const vh   = ventas.filter(v => v.fecha?.toDate?.()?.toISOString?.().startsWith(hoy) || (typeof v.fecha==="string"&&v.fecha.startsWith(hoy)));
-  const ids  = new Set(vh.map(v => v.id));
-  const dh   = detalleVentas.filter(d => ids.has(d.id_venta));
-  const tot  = dh.reduce((s,d) => s + (parseFloat(d.precio_unitario||0)*parseInt(d.cantidad||1)), 0);
+  const hoy  = claveDia(new Date());
+  const vh   = ventas.filter(v => { const f = fechaVenta(v); return f && claveDia(f) === hoy; });
+  const tot  = vh.reduce((s,v) => s + parseFloat(v.total||0), 0);
   const crit = productos.filter(p => parseInt(p.stock||0) <= 2).length;
 
   const mTotal   = document.getElementById("m-total");
@@ -598,6 +752,7 @@ window.agregarAlCarrito = function() {
     sub: productoActual.subcategoria||"",
     color: productoActual.color||"",
     precio: parseFloat(productoActual.precio_venta),
+    costo: parseFloat(productoActual.costo||0),
     cantidad: cant
   });
   document.getElementById("prod-result").classList.remove("visible");
@@ -671,6 +826,8 @@ window.seleccionarEstado = function(estado) {
 
 // Inicializar estado por defecto
 setTimeout(() => seleccionarEstado("Pendiente entrega"), 100);
+
+window.abrirTicket = function() {
   const baseProd = carrito.reduce((s,it)=>s+it.precio*it.cantidad,0);
   const baseAdic = adicionales.reduce((s,a)=>s+a.precio,0);
   const metodo   = document.getElementById("ped-metodo").value;
@@ -733,7 +890,8 @@ window.confirmarVenta = async function() {
         nombre_prod: it.nombre,
         subcategoria: it.sub,
         cantidad: it.cantidad,
-        precio_unitario: it.precio
+        precio_unitario: it.precio,
+        costo_unitario: it.costo||0
       }));
       // Descontar stock
       const prodRef = doc(db,"productos",it.firestoreId);
@@ -1064,46 +1222,10 @@ window.guardarProducto = async function() {
 
 // ── HISTORIAL ───────────────────────────────────────────
 function renderHistorialPage() {
-  const el=document.getElementById("historial-list");
-  if(!el)return;
-
-  const mes=new Date().toISOString().slice(0,7);
-  const vm=ventas.filter(v=>{
-    const f=v.fecha?.toDate?.()?.toISOString?.().slice(0,7)||String(v.fecha||"").slice(0,7);
-    return f===mes;
-  });
-  const ids=new Set(vm.map(v=>v.id));
-  const dm=detalleVentas.filter(d=>ids.has(d.id_venta));
-  const totalMes=dm.reduce((s,d)=>s+parseFloat(d.precio_unitario||0)*parseInt(d.cantidad||1),0);
-
-  const mMes=document.getElementById("h-mes");
-  const mCant=document.getElementById("h-mes-cant");
-  if(mMes)mMes.textContent="$"+totalMes.toLocaleString("es-AR",{maximumFractionDigits:0});
-  if(mCant)mCant.textContent=vm.length+" pedidos";
-
-  // Rentabilidad
-  const mapaCosto={};
-  productos.forEach(p=>{mapaCosto[(p.art||"").toUpperCase()]=parseFloat(p.costo||0);});
-  const costoTotal=dm.filter(d=>(d.art||"").toUpperCase()!=="ADICIONAL")
-    .reduce((s,d)=>s+(mapaCosto[(d.art||"").toUpperCase()]||0)*parseInt(d.cantidad||1),0);
-  const ganancia=totalMes-costoTotal;
-  const margenPct=totalMes>0?(ganancia/totalMes*100).toFixed(0):0;
-
-  const rentEl=document.getElementById("h-rentabilidad");
-  if(rentEl)rentEl.innerHTML=`
-    <div class="metric" style="grid-column:1/-1;background:rgba(200,240,74,.06);border-color:rgba(200,240,74,.2)">
-      <div style="display:flex;justify-content:space-between;align-items:center">
-        <div><div class="metric-label">Ganancia este mes</div><div class="metric-value" style="color:var(--accent)">$${ganancia.toLocaleString("es-AR",{maximumFractionDigits:0})}</div></div>
-        <div style="text-align:right"><div class="metric-label">Margen</div><div style="font-size:28px;font-weight:800;color:${margenPct>=50?"var(--accent)":margenPct>=30?"var(--warn)":"var(--danger)"}">${margenPct}%</div></div>
-        <div style="text-align:right"><div class="metric-label">Costo vendido</div><div style="font-size:18px;font-weight:700;color:var(--text2)">$${costoTotal.toLocaleString("es-AR",{maximumFractionDigits:0})}</div></div>
-      </div>
-    </div>`;
-
-  const cc={};ventas.forEach(v=>{cc[v.canal]=(cc[v.canal]||0)+1;});
-  const top=Object.entries(cc).sort((a,b)=>b[1]-a[1])[0];
-  const hCanal=document.getElementById("h-canal");
-  if(hCanal)hCanal.textContent=top?top[0]:"—";
-
+  if (!document.getElementById("historial-list")) return;
+  renderResumenMensual();
+  const lab = document.getElementById("h-filtro-label");
+  if (lab) lab.innerHTML = "";
   renderHistorial(ventas);
 }
 
@@ -1156,9 +1278,19 @@ window.filtrarFecha = function(periodo) {
   });
   const ahora=new Date();
   let fil=ventas;
-  if(periodo==="hoy"){const h=ahora.toISOString().slice(0,10);fil=ventas.filter(v=>{const f=v.fecha?.toDate?.()?.toISOString?.().slice(0,10)||String(v.fecha||"").slice(0,10);return f===h;});}
-  else if(periodo==="semana"){const ini=new Date(ahora);ini.setDate(ahora.getDate()-ahora.getDay());fil=ventas.filter(v=>{const f=v.fecha?.toDate?.()?.getTime?.()||0;return f>=ini.getTime();});}
-  else if(periodo==="mes"){const m=ahora.toISOString().slice(0,7);fil=ventas.filter(v=>{const f=v.fecha?.toDate?.()?.toISOString?.().slice(0,7)||String(v.fecha||"").slice(0,7);return f===m;});}
+  if(periodo==="hoy"){
+    const h=claveDia(ahora);
+    fil=ventas.filter(v=>{const f=fechaVenta(v);return f&&claveDia(f)===h;});
+  } else if(periodo==="semana"){
+    const dia=(ahora.getDay()+6)%7; // la semana arranca el lunes
+    const ini=new Date(ahora.getFullYear(),ahora.getMonth(),ahora.getDate()-dia);
+    fil=ventas.filter(v=>{const f=fechaVenta(v);return f&&f>=ini;});
+  } else if(periodo==="mes"){
+    const m=claveMes(ahora);
+    fil=ventas.filter(v=>{const f=fechaVenta(v);return f&&claveMes(f)===m;});
+  }
+  const lab=document.getElementById("h-filtro-label");
+  if(lab)lab.innerHTML="";
   renderHistorial(fil);
 }
 
@@ -1181,9 +1313,12 @@ function renderConfig() {
     <div class="config-item"><span class="config-item-label">${c}</span><span class="badge badge-ok" style="background:rgba(74,184,240,.12);color:var(--accent2)">${p}</span></div>`).join("");
   const ls=document.getElementById("last-sync");
   if(ls)ls.textContent=new Date().toLocaleTimeString("es-AR");
+  const av=document.getElementById("app-version");
+  if(av)av.textContent=APP_VERSION;
 }
 
 // ── INIT ────────────────────────────────────────────────
+document.getElementById("sidebar-version").textContent=APP_VERSION;
 document.getElementById("fecha-hoy").textContent=new Date().toLocaleDateString("es-AR",{weekday:"long",day:"numeric",month:"long"});
 cargarDatos();
 </script>
@@ -1228,7 +1363,7 @@ cargarDatos();
       Config
     </button>
   </nav>
-  <div style="padding:0 20px"><div style="font-size:10px;color:var(--text3)" id="sidebar-sync">Firebase en tiempo real</div></div>
+  <div style="padding:0 20px"><div style="font-size:10px;color:var(--text3)" id="sidebar-sync">Firebase en tiempo real · <span id="sidebar-version"></span></div></div>
 </aside>
 
 <div class="toast" id="toast"></div>
@@ -1320,21 +1455,19 @@ cargarDatos();
 <div class="page" id="page-historial">
   <div class="topbar-mobile"><div><div class="topbar-title">Historial</div></div><div class="topbar-avatar">📈</div></div>
   <div class="page-header"><h1><span class="accent">Historial</span></h1><p>Ventas registradas</p></div>
-  <div class="row row-2" style="margin-bottom:12px;gap:10px">
-    <div class="metric"><div class="metric-label">Este mes</div><div class="metric-value" id="h-mes">$0</div><div class="metric-delta" id="h-mes-cant">0 pedidos</div></div>
-    <div class="metric"><div class="metric-label">Canal líder</div><div class="metric-value" style="font-size:18px" id="h-canal">—</div><div class="metric-delta">más ventas</div></div>
-  </div>
-  <div id="h-rentabilidad" style="margin-bottom:12px"></div>
+  <div id="h-resumen"></div>
+  <div id="h-meses"></div>
   <div class="search-bar">
     <svg class="search-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="6.5" cy="6.5" r="5"/><path d="M10.5 10.5L14 14"/></svg>
     <input type="text" id="hist-busq" placeholder="Buscar por cliente u orden..." oninput="filtrarHistorial()">
   </div>
   <div style="display:flex;gap:8px;margin-bottom:14px;overflow-x:auto;scrollbar-width:none">
-    <button class="btn-sm btn-accent2" id="filtro-hoy" onclick="filtrarFecha('hoy')" style="white-space:nowrap">Hoy</button>
+    <button class="btn-sm btn-secondary" id="filtro-hoy" onclick="filtrarFecha('hoy')" style="white-space:nowrap">Hoy</button>
     <button class="btn-sm btn-secondary" id="filtro-semana" onclick="filtrarFecha('semana')" style="white-space:nowrap">Esta semana</button>
     <button class="btn-sm btn-secondary" id="filtro-mes" onclick="filtrarFecha('mes')" style="white-space:nowrap">Este mes</button>
-    <button class="btn-sm btn-secondary" id="filtro-todo" onclick="filtrarFecha('todo')" style="white-space:nowrap">Todo</button>
+    <button class="btn-sm btn-accent2" id="filtro-todo" onclick="filtrarFecha('todo')" style="white-space:nowrap">Todo</button>
   </div>
+  <div id="h-filtro-label" style="margin-bottom:10px"></div>
   <div id="historial-list"><div class="loading"><div class="spinner"></div>Cargando...</div></div>
 </div>
 
@@ -1471,6 +1604,8 @@ cargarDatos();
     <div class="config-item"><span class="config-item-label">Base de datos</span><span class="badge badge-ok">● Firebase</span></div>
     <div class="config-item"><span class="config-item-label">Proyecto</span><span class="config-item-value">bendito-mate-ba</span></div>
     <div class="config-item"><span class="config-item-label">Última sync</span><span class="config-item-value" id="last-sync">En tiempo real</span></div>
+    <div class="config-item"><span class="config-item-label">Versión de la app</span><span class="config-item-value" id="app-version">—</span></div>
+    <button class="btn btn-secondary" onclick="actualizarApp()" style="margin-top:12px">↻ Buscar actualización</button>
   </div>
   <div class="card"><div class="card-title">Canales activos</div><div id="canales-config"></div></div>
   <div class="card"><div class="card-title">Prefijos de categoría</div><div id="prefijos-config"></div></div>
